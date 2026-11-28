@@ -135,3 +135,7 @@ Comece pela primeira saída que faltou e abra os logs da função que deveria gr
 | A função Gold retorna `{"gold":[]}` | A chave do evento precisa começar com `02-silver/` e terminar em `_silver.csv`. |
 | A função Gold retorna `AccessDenied` ao buscar histórico | Confira `s3:ListBucket` no bucket e a permissão de leitura dos CSVs Silver na role de execução. |
 | Uma variação aparece como `null` | Verifique se há amostras na janela de comparação. Uma coleta curta já gera pontos no gráfico, mas precisa de histórico para comparar com uma hora antes ou com o dia anterior. |
+
+## Previsoes de componentes
+
+A Gold agora publica tambem `_gold_previsao.json`. Cada registro identifica a placa, a janela usada (`janela_visualizacao_min`), a hora base, o horizonte e os percentuais previstos para CPU, RAM e Flash. A janela de 60 minutos gera previsao para 5 minutos; as janelas de 360 e 1440 minutos geram pontos a cada 5 minutos ate 180 minutos. A previsao usa regressao linear dos valores por minuto da respectiva janela e limita os percentuais ao intervalo de 0 a 100. Se houver menos de tres minutos validos, usa o ultimo valor disponivel e identifica o metodo em `*_metodo_previsao`. O node web deve escolher os registros pelo periodo selecionado e desenhar `*_pct_previsto` a partir de `ts_previsto`.

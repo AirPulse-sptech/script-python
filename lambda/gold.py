@@ -320,6 +320,62 @@ def calcular_serie_minuto(silver, alertas=None):
     return serie
 
 
+COLUNAS_PREVISAO = [
+    *CHAVES_BASE, "janela_visualizacao_min", "ts_referencia", "horizonte_min", "ts_previsto",
+    "cpu_pct_previsto", "ram_pct_previsto", "flash_pct_previsto",
+    "cpu_metodo_previsao", "ram_metodo_previsao", "flash_metodo_previsao",
+]
+
+
+def gerar_previsoes(grupo):
+    """Prevê métricas a partir da tendência linear de cada janela recente."""
+    if grupo.empty:
+        return pd.DataFrame(columns=COLUNAS_PREVISAO)
+
+    referencia = grupo["ts"].max()
+    configuracoes = ((60, (5,)), (360, range(5, 181, 5)), (1440, range(5, 181, 5)))
+    previsoes = []
+    for janela_min, horizontes in configuracoes:
+        inicio = referencia - pd.Timedelta(minutes=janela_min)
+        janela = grupo.loc[grupo["ts"].gt(inicio) & grupo["ts"].le(referencia)]
+        por_minuto = (
+            janela.assign(minuto=janela["ts"].dt.floor("min"))
+            .groupby("minuto", sort=True)[list(NOMES_METRICAS)].mean()
+        )
+        modelos = {}
+        for metrica, nome in NOMES_METRICAS.items():
+            valores = pd.to_numeric(por_minuto[metrica], errors="coerce").dropna()
+            if valores.empty:
+                continue
+            if len(valores) >= 3 and valores.index.nunique() >= 3:
+                horas = (valores.index - referencia).total_seconds() / 3600
+                inclinacao, intercepto = np.polyfit(horas, valores.to_numpy(dtype=float), 1)
+                modelos[nome] = (inclinacao, intercepto, "REGRESSAO_LINEAR")
+            else:
+                # Coletas recentes podem ter poucos minutos; mantém uma previsão
+                # estável com o último valor válido em vez de publicar lista vazia.
+                modelos[nome] = (0.0, float(valores.iloc[-1]), "ULTIMO_VALOR")
+
+        for horizonte_min in horizontes:
+            linha = {
+                **{chave: grupo[chave].iloc[-1] for chave in CHAVES_BASE},
+                "janela_visualizacao_min": janela_min,
+                "ts_referencia": referencia,
+                "horizonte_min": horizonte_min,
+                "ts_previsto": referencia + pd.Timedelta(minutes=horizonte_min),
+            }
+            horas_futuras = horizonte_min / 60
+            for nome in NOMES_METRICAS.values():
+                inclinacao, intercepto, metodo = modelos.get(nome, (np.nan, np.nan, None))
+                previsto = inclinacao * horas_futuras + intercepto
+                linha[f"{nome}_pct_previsto"] = round(float(np.clip(previsto, 0, 100)), 2) if np.isfinite(previsto) else np.nan
+                linha[f"{nome}_metodo_previsao"] = metodo
+            if any(pd.notna(linha[f"{nome}_pct_previsto"]) for nome in NOMES_METRICAS.values()):
+                previsoes.append(linha)
+
+    return pd.DataFrame(previsoes, columns=COLUNAS_PREVISAO)
+
+
 def classificar_eventos_por_minuto(alertas, serie):
     eventos = alertas.drop(columns=["sessao", "nivel_apos_evento"])
     if eventos.empty:
@@ -423,6 +479,7 @@ def gerar_datasets_gold(silver, historico, coleta_id):
     serie = calcular_serie_minuto(silver, alertas)
     grupos_historico = dict(tuple(historico.groupby(CHAVES_BASE, sort=False)))
     monitoramento_placas = []
+    previsoes_placas = []
     for identidade, atual in silver.groupby(CHAVES_BASE, sort=False):
         passado = grupos_historico.get(identidade, atual.iloc[:0])
         passado = passado.loc[passado["ts"].le(atual["ts"].max())]
@@ -431,9 +488,16 @@ def gerar_datasets_gold(silver, historico, coleta_id):
         monitoramento = criar_resumo_placa(grupo, atual.sort_values("ts"))
         monitoramento["sessoes"] = list(calcular_kpis_sessoes(grupo, coleta_id))
         monitoramento_placas.append(monitoramento)
+        previsoes_placas.append(gerar_previsoes(grupo))
+
+    previsoes = (
+        pd.concat(previsoes_placas, ignore_index=True)
+        if previsoes_placas else pd.DataFrame(columns=COLUNAS_PREVISAO)
+    )
 
     return {
         "gold_alertas": vincular_componente_alertas(classificar_eventos_por_minuto(alertas, serie), silver),
         "gold_monitoramento_placa": pd.DataFrame(monitoramento_placas),
         "gold_serie_1min": serie,
+        "gold_previsao": previsoes,
     }
