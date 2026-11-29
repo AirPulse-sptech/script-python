@@ -3,3 +3,4 @@ $pasta
 $airpulseBuild
 /airpulse-etl.zip
 /.airpulse-build-*/
+__pycache__

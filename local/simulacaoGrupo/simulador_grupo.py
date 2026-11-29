@@ -32,7 +32,7 @@ class Incidente:
     percentuais: tuple[float, ...]
 
 
-def programar_incidente(fmc, partida, intervalo, seed, cenario, recente):
+def programar_incidente(fmc, partida, intervalo, seed, cenario, recente, aberto=False):
     componente, nivel = cenario
     limites = LIMITES[componente]
     rng = random.Random(f"grupo/incidente/{seed}/{fmc['hostname']}/{partida.isoformat()}")
@@ -44,8 +44,9 @@ def programar_incidente(fmc, partida, intervalo, seed, cenario, recente):
         alvos.extend([atencao] * patamar)
     if nivel in ("CRITICO", "ESCALONAMENTO"):
         alvos.extend([critico] * patamar)
-        # Mantém uma leitura entre os limiares de recuperação antes do encerramento.
-        alvos.extend([atencao - 5] * max(1, ceil(30 / intervalo)))
+        if not aberto:
+            # Mantém uma leitura entre os limiares de recuperação antes do encerramento.
+            alvos.extend([atencao - 5] * max(1, ceil(30 / intervalo)))
 
     fim_voo = int(DURACAO_VOO.total_seconds())
     if recente:
@@ -53,11 +54,13 @@ def programar_incidente(fmc, partida, intervalo, seed, cenario, recente):
     else:
         primeiro, ultimo = INICIO_CRUZEIRO + 5 * 60, FIM_CRUZEIRO - 5 * 60
     primeira_amostra = rng.randint(ceil(primeiro / intervalo), ultimo // intervalo - len(alvos))
+    if aberto:
+        alvos.extend([alvos[-1]] * (ceil(fim_voo / intervalo) - primeira_amostra - len(alvos)))
     percentuais = tuple(alvo + rng.uniform(-0.6, 0.6) for alvo in alvos)
     return Incidente(componente, nivel, primeira_amostra, percentuais)
 
 
-def planejar_incidentes(voos, quantidade, intervalo, seed):
+def planejar_incidentes(voos, quantidade, intervalo, seed, alerta_aberto=False):
     ultimos = {fmc["hostname"]: i for i, (_, fmc) in enumerate(voos)}
     recentes = sorted(ultimos.values())
     historicos = [i for i, (_, fmc) in enumerate(voos) if i != ultimos[fmc["hostname"]]]
@@ -76,7 +79,10 @@ def planejar_incidentes(voos, quantidade, intervalo, seed):
         partida, fmc = voos[indice]
         possiveis = cenarios_possiveis(fmc)
         cenario = possiveis[ordem % len(possiveis)]
-        planejados[indice] = programar_incidente(fmc, partida, intervalo, seed, cenario, indice in recentes)
+        planejados[indice] = programar_incidente(
+            fmc, partida, intervalo, seed, cenario, indice in recentes,
+            aberto=alerta_aberto and indice == escolhidos[-1],
+        )
     return planejados
 
 
@@ -173,6 +179,7 @@ def main():
     parser.add_argument("--ate", type=date.fromisoformat, help="último dia em Brasília (AAAA-MM-DD)")
     parser.add_argument("--intervalo", type=int, default=10, help="segundos entre leituras em voo, de 1 a 60")
     parser.add_argument("--incidentes", type=int, help="falhas planejadas (padrão: até 7; use 0 para desativar)")
+    parser.add_argument("--alerta-aberto", action="store_true", help="mantém o incidente mais recente aberto até a última leitura do voo")
     parser.add_argument("--seed", type=int, default=12345)
     destino = parser.add_mutually_exclusive_group()
     destino.add_argument("--saida", type=Path, help="pasta para salvar o Bronze (padrão: bronze-grupo)")
@@ -203,7 +210,9 @@ def main():
     quantidade = min(len(INCIDENTES), len(voos)) if args.incidentes is None else args.incidentes
     if not 0 <= quantidade <= len(voos):
         parser.error(f"Informe --incidentes entre 0 e {len(voos)}.")
-    incidentes = planejar_incidentes(voos, quantidade, args.intervalo, args.seed)
+    if args.alerta_aberto and quantidade == 0:
+        parser.error("--alerta-aberto exige pelo menos um incidente.")
+    incidentes = planejar_incidentes(voos, quantidade, args.intervalo, args.seed, args.alerta_aberto)
 
     s3, bucket, prefixo = None, None, "01-bronze"
     saida = (args.saida or Path("bronze-grupo")).resolve()
