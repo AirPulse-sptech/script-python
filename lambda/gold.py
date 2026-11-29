@@ -20,10 +20,8 @@ NOMES_METRICAS = {"cpu_pct": "cpu", "ram_pct": "ram", "flash_pct": "flash"}
 
 PERSISTENCIA_AMOSTRAS = 3
 HISTERESE_PTS = 5.0
-PESO_ATENCAO = 0.5
-PESO_CRITICO = 2.0
-PENALIDADE_COMPLETUDE_POR_PONTO = 0.3
-MIN_AMOSTRAS_HEALTH = 3
+PESO_ATENCAO = 5
+PESO_CRITICO = 15
 
 
 def vincular_componente_alertas(df_alertas, df_silver):
@@ -161,41 +159,6 @@ def _limites_do_grupo(grupo: pd.DataFrame, metrica: str):
     if len(atencao) != 1 or len(critico) != 1 or not atencao[0] < critico[0]:
         return None
     return float(atencao[0]), float(critico[0])
-
-def _calcular_health_score(grupo: pd.DataFrame, completude: float):
-    # Score por severidade máxima por amostra; crítico não acumula atenção também.
-    # Primeiro identifica quais métricas têm limites válidos para execução.
-    metricas_configuradas = [
-        metrica for metrica in METRICAS_ALERTAVEIS if _limites_do_grupo(grupo, metrica)
-    ]
-    if not metricas_configuradas or pd.isna(completude):
-        return np.nan
-    atencao_alguma = pd.Series(False, index=grupo.index)
-    critico_algum = pd.Series(False, index=grupo.index)
-    amostra_valida = pd.Series(False, index=grupo.index)
-    for metrica in metricas_configuradas:
-        # Cada amostra entra no denominador se pelo menos uma métrica configurada é válida.
-        serie = pd.to_numeric(grupo[metrica], errors="coerce")
-        limite_atencao, limite_critico = _limites_do_grupo(grupo, metrica)
-        valido = serie.notna() & np.isfinite(serie)
-        amostra_valida = amostra_valida | valido
-        critico_algum = critico_algum | valido & (serie >= limite_critico)
-        atencao_alguma = atencao_alguma | valido & (serie >= limite_atencao) & (serie < limite_critico)
-    # Usa só as amostras em que ao menos uma métrica configurada tem valor válido.
-    denominador = int(amostra_valida.sum())
-    if denominador < MIN_AMOSTRAS_HEALTH:
-        return np.nan
-    pct_critico = float((critico_algum & amostra_valida).sum() / denominador * 100)
-    pct_atencao = float((atencao_alguma & ~critico_algum & amostra_valida).sum() / denominador * 100)
-    # Penaliza atenção e crítico com pesos diferentes e também considera a falta de dados.
-    penalidade = (
-        PESO_ATENCAO * pct_atencao
-        + PESO_CRITICO * pct_critico
-        + max(0.0, 100.0 - float(completude)) * PENALIDADE_COMPLETUDE_POR_PONTO
-    )
-
-    score = max(0.0, min(100.0, 100.0 - penalidade))
-    return round(score, 1)
 
 def _minutos_criticos(grupo, metrica):
     niveis = grupo[f"nivel_{metrica}"]
@@ -394,13 +357,30 @@ def classificar_eventos_por_minuto(alertas, serie):
     return eventos.drop(columns=["minuto", "nivel_predominante"])
 
 
-def _saude_hora(grupo, fim):
-    janela = grupo.loc[grupo["ts"].gt(fim - UMA_HORA) & grupo["ts"].le(fim)]
-    cadencia = janela["intervalo_esperado_s"].dropna().unique()
-    if len(cadencia) != 1 or cadencia[0] <= 0:
-        return np.nan
-    completude = min(100.0, len(janela) * float(cadencia[0]) / 3600 * 100)
-    return _calcular_health_score(janela, completude)
+def _pontuar_alertas(alertas_do_dia, fim):
+    eventos = alertas_do_dia.loc[alertas_do_dia["ts_evento"].le(fim)]
+    ocorrencias = set(eventos.loc[eventos["tipo_evento"].eq("ABERTURA"), "alerta_id"])
+    criticas = ocorrencias.intersection(eventos.loc[eventos["nivel_apos_evento"].eq("CRITICO"), "alerta_id"])
+    penalidade = (len(ocorrencias) - len(criticas)) * PESO_ATENCAO + len(criticas) * PESO_CRITICO
+    return max(0, 100 - penalidade)
+
+
+def _saude_do_dia(grupo, fim):
+    inicio_dia = fim.tz_convert(FUSO_BRASILIA).normalize()
+    no_dia = grupo["ts"].between(inicio_dia, fim)
+    leituras_do_dia = grupo.loc[no_dia]
+    if not any(leituras_do_dia[f"nivel_{metrica}"].isin(SEVERIDADE).any() for metrica in METRICAS_ALERTAVEIS):
+        return np.nan, np.nan
+
+    # A Silver reinicia a numeração de sessões em cada coleta. Mantém as amostras
+    # anteriores à meia-noite dessas sessões para reconhecer alertas já abertos.
+    sessoes = grupo.groupby(["coleta_id", "sessao"], sort=False).ngroup()
+    relevantes = sessoes.isin(sessoes.loc[no_dia]) & grupo["ts"].le(fim)
+    alertas = gerar_alertas(grupo.loc[relevantes].assign(sessao=sessoes.loc[relevantes]))
+    alertas_do_dia = alertas.loc[alertas["ts_evento"].ge(inicio_dia)]
+    atual = _pontuar_alertas(alertas_do_dia, fim)
+    anterior = _pontuar_alertas(alertas_do_dia, fim - UMA_HORA)
+    return atual, atual - anterior
 
 
 def _valor_referencia(grupo, metrica, instante):
@@ -431,8 +411,7 @@ def _dias_ate_limite_disco(grupo, instante, valor, limite):
 def criar_resumo_placa(grupo, atual):
     ultima = atual.iloc[-1]
     fim = ultima["ts"]
-    saude = _saude_hora(grupo, fim)
-    saude_anterior = _saude_hora(grupo, fim - UMA_HORA)
+    saude, variacao_saude = _saude_do_dia(grupo, fim)
     if pd.isna(saude):
         estado_saude = "SEM_DADOS"
     elif saude < SAUDE_CRITICO:
@@ -445,7 +424,7 @@ def criar_resumo_placa(grupo, atual):
     resumo = {
         **{coluna: ultima[coluna] for coluna in CHAVES_BASE},
         "ultima_amostra_utc": fim,
-        "health_score": saude, "health_delta_pontos": round(saude - saude_anterior, 1),
+        "health_score": saude, "health_delta_pontos": variacao_saude,
         "health_limite_atencao": SAUDE_ATENCAO, "health_limite_critico": SAUDE_CRITICO,
         "estado_saude": estado_saude,
     }

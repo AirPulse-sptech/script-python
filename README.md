@@ -104,7 +104,8 @@ No monitoramento, `sessao_id` identifica o voo ou, se faltar o ID do voo, a cole
 
 - CPU e RAM comparam o uso com a leitura mais próxima de uma hora antes, dentro de cinco minutos de tolerância. Disco usa a última leitura válida do dia anterior no horário de Brasília. Nos JSONs, o disco usa o prefixo `flash`. Se faltar referência, a variação fica `null`.
 - O uso de RAM fica entre 0% e 100%. Uma leitura que atinge ou excede a capacidade de referência aparece como 100%. O valor em bytes fica disponível no Silver.
-- A variação da saúde compara a nota da última hora com a da hora anterior. A estimativa do disco usa médias por minuto das últimas 24 horas.
+- A nota de saúde começa em 100 a cada dia, no horário de Brasília. Cada alerta com abertura confirmada no dia desconta 5 pontos em atenção ou 15 em crítico, considerando o maior nível confirmado da ocorrência. A nota tem piso 0. A variação mostra quantos pontos foram perdidos na última hora, dentro do mesmo dia.
+- A estimativa do disco usa médias por minuto das últimas 24 horas.
 - Abertura e escalonamento de alertas exigem três leituras consecutivas no mesmo nível. Para recuperar, o valor precisa cair mais de cinco pontos percentuais abaixo do limite correspondente.
 - A duração começa na confirmação do alerta (`ts_evento`). O Gold divide os intervalos consecutivos na virada de cada minuto e classifica pelo nível com mais segundos, com desempate em favor de `CRITICO`. Lacunas de coleta e o tempo após a última leitura ficam fora da contagem.
 - O nome da pasta usa o horário de Brasília. Os horários nos registros ficam em UTC. Por exemplo, `2026-11-24T21:53:00.000Z` corresponde a **24/11/2026 às 18:53** em Brasília.
